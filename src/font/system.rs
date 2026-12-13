@@ -4,16 +4,66 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
+use fontdb::{FaceInfo, Style};
 
 // re-export fontdb and rustybuzz
 pub use fontdb;
 pub use rustybuzz;
 
+/// How closely a face matches the [`Attrs`] it is being considered for.
+///
+/// The derived ordering is used to sort fallback candidates: faces with the requested stretch
+/// and style come first, sorted by weight as before, and faces with a different stretch or style
+/// come after them. That keeps the usual choice whenever a face in the requested style has the
+/// glyph, while still leaving a fallback for text such as CJK in italics, where the fonts that
+/// cover the script usually ship no italic face at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FontMatchKey {
+    pub(crate) font_stretch_diff: u16,
+    pub(crate) font_style_diff: u8,
     pub(crate) font_weight_diff: u16,
     pub(crate) font_weight: u16,
     pub(crate) id: fontdb::ID,
+}
+
+impl FontMatchKey {
+    fn new(attrs: &Attrs, face: &FaceInfo) -> Self {
+        //TODO: smarter way of detecting emoji
+        // Emoji fonts rarely come in more than one style, so they count as a match for any.
+        let is_emoji = face.post_script_name.contains("Emoji");
+        let (font_stretch_diff, font_style_diff) = if is_emoji {
+            (0, 0)
+        } else {
+            (
+                attrs.stretch.to_number().abs_diff(face.stretch.to_number()),
+                style_diff(attrs.style, face.style),
+            )
+        };
+
+        Self {
+            font_stretch_diff,
+            font_style_diff,
+            font_weight_diff: attrs.weight.0.abs_diff(face.weight.0),
+            font_weight: face.weight.0,
+            id: face.id,
+        }
+    }
+
+    /// Whether the face has the requested stretch and style, whatever its weight.
+    pub(crate) fn matches_stretch_and_style(&self) -> bool {
+        self.font_stretch_diff == 0 && self.font_style_diff == 0
+    }
+}
+
+/// Italic and oblique are closer to each other than either is to normal.
+fn style_diff(requested: Style, face: Style) -> u8 {
+    match (requested, face) {
+        (Style::Normal, Style::Normal)
+        | (Style::Italic, Style::Italic)
+        | (Style::Oblique, Style::Oblique) => 0,
+        (Style::Italic, Style::Oblique) | (Style::Oblique, Style::Italic) => 1,
+        _ => 2,
+    }
 }
 
 struct FontCachedCodepointSupportInfo {
@@ -331,15 +381,11 @@ impl FontSystem {
                 let mut font_match_keys = self
                     .db
                     .faces()
-                    .filter(|face| attrs.matches(face))
-                    .map(|face| FontMatchKey {
-                        font_weight_diff: attrs.weight.0.abs_diff(face.weight.0),
-                        font_weight: face.weight.0,
-                        id: face.id,
-                    })
+                    .map(|face| FontMatchKey::new(&attrs, face))
                     .collect::<Vec<_>>();
 
-                // Sort so we get the keys with weight_offset=0 first
+                // Sort so the faces in the requested stretch and style come first, and among
+                // those, the keys with weight_offset=0
                 font_match_keys.sort();
 
                 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -411,5 +457,52 @@ impl<'a, T> Deref for BorrowedWithFontSystem<'a, T> {
 impl<'a, T> DerefMut for BorrowedWithFontSystem<'a, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.inner
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Family;
+    use fontdb::{Database, Weight};
+
+    /// Loads Inter and returns a copy of its face info, for registering made-up faces from it.
+    fn inter(db: &mut Database) -> FaceInfo {
+        db.load_font_data(include_bytes!("../../fonts/Inter-Regular.ttf").to_vec());
+        db.faces().next().unwrap().clone()
+    }
+
+    #[test]
+    fn faces_in_the_requested_style_come_first() {
+        let mut db = Database::new();
+        let inter = inter(&mut db);
+        let regular = inter.id;
+        let italic = db.push_face_info(FaceInfo {
+            style: Style::Italic,
+            ..inter.clone()
+        });
+        let bold_italic = db.push_face_info(FaceInfo {
+            style: Style::Italic,
+            weight: Weight::BOLD,
+            ..inter.clone()
+        });
+        let emoji = db.push_face_info(FaceInfo {
+            post_script_name: "NotoColorEmoji".into(),
+            ..inter
+        });
+
+        let mut font_system = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let attrs = Attrs::new()
+            .family(Family::Name("Inter"))
+            .style(Style::Italic);
+        let ids = font_system
+            .get_font_matches(attrs)
+            .iter()
+            .map(|key| key.id)
+            .collect::<Vec<_>>();
+
+        // Italic faces by weight, with the emoji face counting as a match, then the upright face,
+        // which used to be left out altogether.
+        assert_eq!(ids, [italic, emoji, bold_italic, regular]);
     }
 }

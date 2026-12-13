@@ -151,10 +151,17 @@ impl<'a> Iterator for FontFallbackIter<'a> {
             }
         }
 
+        // Monospace fallbacks are ranked by weight and codepoint coverage alone, so only faces in
+        // the requested stretch and style take part there. Faces in another stretch or style are
+        // still tried after them, by the script, common and last-resort fallbacks below.
         let font_match_keys_iter = |is_mono| {
-            self.font_match_keys
-                .iter()
-                .filter(move |m_key| m_key.font_weight_diff == 0 || is_mono)
+            self.font_match_keys.iter().filter(move |m_key| {
+                if is_mono {
+                    m_key.matches_stretch_and_style()
+                } else {
+                    m_key.font_weight_diff == 0
+                }
+            })
         };
 
         'DEF_FAM: while self.default_i < self.default_families.len() {
